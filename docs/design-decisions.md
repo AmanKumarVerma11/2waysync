@@ -36,6 +36,7 @@ This file records the important choices behind the system design. It is a concis
 ## Outage recovery
 
 - Salesforce changes missed during the outage are recovered by querying records changed since a saved `LastModifiedDate` checkpoint.
+- `LastModifiedDate` is record-level, so a recovered field counts as a Salesforce change only if its value differs from the per-field `sf_base_value` (last value known to be in Salesforce). Otherwise a phone edit in Salesforce would revert an unsent portal city edit. Fallback timestamps are marked `approximate_timestamp`.
 - Page size: 200 records. Checkpoint advances only after a page is fully persisted, with an overlap window.
 - This requires a reliable Salesforce query capability. If unavailable, missed webhook changes may not be recoverable.
 - Outbound jobs persist in PostgreSQL and survive worker restarts.

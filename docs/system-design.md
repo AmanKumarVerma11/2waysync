@@ -14,6 +14,7 @@
 | Salesforce conditional update | Salesforce supports a conditional update that rejects a write if the record changed since our check | If unsupported, a race remains between our stale-job check and the API write; we can narrow the window and reconcile afterward, but cannot guarantee that a newer Salesforce edit is never overwritten |
 | Record identity | Salesforce supports an external-ID field containing the portal record ID | Without it, simultaneous creates can produce duplicate records and need a separate reconciliation process |
 | Create webhook | The create webhook includes all fields required to create the portal record | Otherwise fetch the full Salesforce record through the shared API limiter |
+| Salesforce field-level change time | Salesforce Field History (or an equivalent audit) gives exact per-field change times for the 6-hour window | If not, only record-level `LastModifiedDate` is available. Use it as an upper bound, favour Salesforce, and mark the decision `approximate_timestamp` |
 | Webhook authentication | Salesforce signs requests with a shared secret using HMAC-SHA256 in `X-Webhook-Signature` | Confirm the exact signature scheme and rotation process with the Salesforce integration owner |
 
 These are explicit design assumptions, not guaranteed Salesforce capabilities. Confirm the conditional-update and recovery-query assumptions before implementation.
@@ -87,7 +88,7 @@ This order addresses identity, correctness and durability before throughput tuni
 
 | Table | Important fields | Purpose |
 |---|---|---|
-| `records` | `id`, `object_type`, `salesforce_id`, current field values, per-field version and source timestamp | Current portal copy and identity mapping |
+| `records` | `id`, `object_type`, `salesforce_id`, current field values, per-field version and source timestamp, per-field `sf_base_value` | Current portal copy and identity mapping. `sf_base_value` is the last value we know Salesforce holds for that field |
 | `field_history` | `record_id`, `field_name`, old/new value, actor, source, timestamp, status, related job ID | Append-only history of accepted and losing edits |
 | `processed_events` | `event_id`, received time, outcome | Deduplicate Salesforce webhook event IDs |
 | `outbound_jobs` | `job_id`, record ID, changed fields, source history IDs, status, attempts, next retry time | Durable portal-to-Salesforce work queue |
@@ -106,7 +107,7 @@ For an inbound webhook, the record update, field-history rows and processed even
 3. Check `eventId` in `processed_events`. If already processed, acknowledge it without applying it again.
 4. Resolve the portal record by Salesforce ID (or external portal ID for creates).
 5. For each changed field, compare the incoming event timestamp and source with the stored per-field ordering metadata.
-6. Apply winning fields and append history. Record losing edits as `not_applied` so the attempted change is not silently lost.
+6. Apply winning fields and append history. Record losing edits as `not_applied` so the attempted change is not silently lost. For every field in the event, set `sf_base_value` to the incoming value, because Salesforce now holds that value whether or not it wins here.
 7. Persist the processed event ID and field updates in the same transaction.
 8. Acknowledge the webhook after the transaction commits.
 
@@ -122,7 +123,7 @@ If a create webhook arrives for an unknown Salesforce record, create the portal 
 4. The worker reads pending jobs and checks whether each queued field edit still wins against newer stored field state.
 5. If a newer edit superseded the job, mark the job `superseded`, do not send it, and append a new history row recording that outcome. Do not mutate the original history row.
 6. Otherwise send a create or update through Salesforce's official record API, using a shared rate limiter for every Salesforce API call, including retries and recovery reads.
-7. On success, mark the job complete and persist the Salesforce ID for a newly created record. On transient failure, retain the job and retry with backoff. A Salesforce 429 response immediately reduces the sending rate.
+7. On success, mark the job complete, set `sf_base_value` for each sent field to the value sent, and persist the Salesforce ID for a newly created record. On transient failure, retain the job and retry with backoff. A Salesforce 429 response immediately reduces the sending rate.
 
 For portal-created records, create the local record first and enqueue a create job. Later updates wait behind that create job. When the create response returns, save the Salesforce ID mapping.
 
@@ -148,7 +149,17 @@ The outbound worker rechecks whether a queued portal edit is still current immed
 
 **Out-of-order webhook:** compare the event's `occurredAt` with the stored timestamp for each changed field. An older event cannot overwrite a newer field value. Record the losing edit as `not_applied`.
 
-**Outage recovery query:** recovery results may not have webhook event IDs. Use the field value and source timestamp as a reconciliation check: the same value with the same timestamp is a no-op. A different value or timestamp goes through the normal field-level ordering and history rules. Do not treat same value with a newer timestamp as an exact duplicate.
+**Outage recovery query:** recovery results have no webhook event IDs, and `LastModifiedDate` is **record-level**. A recovered record carries the current value of every field, including fields nobody touched, so a newer record timestamp must never be read as "every field was edited at that time".
+
+Worked example of the bug this avoids: during the outage the portal sets `city = Noida` at 10:00. At 10:30 a sales user changes only `phone` in Salesforce. The recovery query returns the record with `city = Delhi` and `LastModifiedDate = 10:30`. Treating Delhi as a 10:30 edit would beat Noida and silently revert the finance user's change.
+
+Rule: every field keeps `sf_base_value`, the last value known to be in Salesforce. It is set when an inbound change is applied and when an outbound job succeeds. For each field of a recovered record:
+
+- Value equals `sf_base_value`: not a Salesforce change. Ignore it, whatever the record timestamp says.
+- Value differs from `sf_base_value`: Salesforce changed this field. Actor is `LastModifiedById`. Event time is the field's exact change time if Salesforce Field History is available (assumption), otherwise `LastModifiedDate`.
+- A changed field then goes through the normal ordering rule (section 7), and only matters against a portal edit if the portal also changed the same field after `sf_base_value` was set.
+
+`LastModifiedDate` is an upper bound on the real edit time, so the fallback leans toward Salesforce. Mark such history rows `resolved_by = approximate_timestamp` so the decision stays auditable. In the example above, `city` equals the base (Delhi), so it is ignored, and `phone` is applied.
 
 Recovery queries use a saved `LastModifiedDate` checkpoint, page by page. Advance the checkpoint only after a page is fully persisted, and use an overlap window so a boundary update is not missed. This depends on Salesforce exposing a reliable query for records changed during the outage.
 
