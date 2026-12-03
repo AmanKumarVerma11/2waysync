@@ -1,0 +1,61 @@
+# Design Decisions and Assumptions
+
+This file records the important choices behind the system design. It is a concise decision log, not a replacement for the full AI chat history.
+
+## Traffic and Salesforce API budget
+
+- Peak traffic assumption: 20 edits/second; quiet traffic: 2 edits/second.
+- Salesforce's stated hard cap is 100 API requests/second.
+- Target 60 requests/second to leave 40 requests/second of headroom.
+- Every Salesforce API request counts against the shared limit, including retries and recovery reads.
+- Recovery arithmetic assumes one outbound request per portal edit as a conservative baseline. Batching or merging repeated edits can reduce the actual call count.
+
+## Event payload and ordering
+
+- Normal Salesforce webhook payloads contain changed fields only.
+- If a full record arrives, diff it against stored values and process only fields that changed.
+- Salesforce event ordering uses webhook `occurredAt`.
+- Portal ordering uses the timestamp assigned by PostgreSQL when the save is accepted.
+- Assume clock skew of no more than one second. Within that tie window, Salesforce wins.
+- Portal same-field concurrent edits use per-field optimistic versions; a stale save is rejected and shown to the user.
+
+## Persistence and audit
+
+- PostgreSQL is the durable store for portal records, field history, processed webhook IDs, outbound jobs and recovery checkpoints.
+- Portal record update, field-history append and outbound-job creation commit atomically.
+- Inbound Salesforce event application, history append and processed-event ID commit atomically.
+- Field history is append-only. Superseding a job does not mutate the original history row; append a separate row recording the superseding outcome.
+
+## Loop prevention
+
+- Only accepted portal-originated edits create outbound jobs.
+- Changes applied from Salesforce webhooks or Salesforce recovery queries never create outbound jobs.
+- Echo events are dropped using integration-user identity plus an outbound job/correlation match. Integration-user identity alone is not enough.
+- An echo must not overwrite a newer field value or create a new history row/outbound job.
+
+## Outage recovery
+
+- Salesforce changes missed during the outage are recovered by querying records changed since a saved `LastModifiedDate` checkpoint.
+- Page size: 200 records. Checkpoint advances only after a page is fully persisted, with an overlap window.
+- This requires a reliable Salesforce query capability. If unavailable, missed webhook changes may not be recoverable.
+- Outbound jobs persist in PostgreSQL and survive worker restarts.
+- Baseline backlog after six hours at 20 edits/second: 432,000 edits.
+- At 60 outbound requests/second while 20 new edits/second continue, net drain is 40 jobs/second: 432,000 / 40 = 10,800 seconds = 180 minutes.
+- This is a baseline, not a worst-case guarantee. Recovery reads, retries and other Salesforce API calls can extend the time; merging/superseding can shorten it.
+- Recovery reads for 432,000 records at 200/page require 2,160 requests, or 36 seconds if they use all 60 requests/second.
+- Simplified sequential combined estimate: 180.9 minutes, with assumptions documented in the system design.
+
+## Assumptions requiring confirmation
+
+1. Salesforce can query records changed since `LastModifiedDate` across the outage window.
+2. Salesforce supports a conditional update or equivalent concurrency check so an outbound write can be rejected if the record changed after our pre-send check. Without it, a race remains; reconciliation reduces but cannot eliminate the risk of overwriting a newer CRM edit.
+3. Salesforce supports a stable external-ID mapping for portal-created records, preventing duplicate creates.
+4. The webhook signature scheme and secret-rotation process can be agreed with the Salesforce integration owner.
+5. Salesforce create webhooks include the fields required to create the portal record; otherwise a full-record fetch is needed.
+
+## Design boundaries
+
+- One backend service with separate webhook-handler and sync-worker roles.
+- PostgreSQL `outbound_jobs` is the durable handoff boundary.
+- No application code is included because the assignment makes it optional and focuses on design.
+- Deletes, UI work, second-region deployment and real Salesforce load testing are out of scope.
