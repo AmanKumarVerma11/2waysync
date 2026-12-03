@@ -133,7 +133,32 @@ For portal-created records, create the local record first and enqueue a create j
 - Inbound: a contact webhook can arrive before its customer's webhook. Store the contact with `customer_salesforce_id` only, and leave the portal `customer_id` null with `parent_pending = true`. Do not reject the event, and do not use a foreign key on the Salesforce ID. When the customer webhook arrives, resolve all pending children in the same transaction. If the customer has not arrived after 10 seconds, fetch it through the shared limiter. This fits the 30-second target, since 10 s plus one read is well under it.
 - Customer and contact edits remain independent in all other respects: a customer-name edit never waits for contact jobs.
 
-A shared limiter targets **60 Salesforce API requests/second**, leaving headroom below the hard **100 requests/second** cap. All worker instances share the same limiter.
+**Claiming jobs and per-record order.** Workers claim jobs with `SELECT ... FOR UPDATE SKIP LOCKED`, so two workers never take the same job. A job is eligible only if it is `pending`, its `next_retry_at` has passed, and no older job for the same `record_id` is still `pending` or `blocked`. Jobs for different records run in parallel; jobs for one record run strictly in creation order. A job waiting in retry backoff therefore holds back younger jobs for that record, which is what keeps two updates to one record from being delivered out of order. Workers learn about new jobs through `LISTEN/NOTIFY`, with a 1-second poll as the fallback.
+
+**Shared rate limiter (design).** A shared limiter targets **60 Salesforce API requests/second**, leaving headroom below the hard **100 requests/second** cap. It lives in PostgreSQL so every worker instance uses the same budget:
+
+- Table `api_budget(window_start, used)`, with one row per 100 ms window and a budget of **6 requests per window** (6 × 10 = 60/s).
+- Before each Salesforce call (writes, retries and recovery reads alike), a worker runs one atomic `INSERT ... ON CONFLICT DO UPDATE SET used = used + 1 WHERE used < 6`. If no row is returned, the window is full and the worker waits for the next one.
+- Short windows avoid the boundary burst that one-second windows allow. Any sliding one-second period overlaps at most 11 windows, so at most 11 × 6 = 66 requests, still under 100.
+- A 429 response writes `backoff_until` for all workers (a single-row table), so one 429 slows everyone at once. Backoff starts at 1 second and doubles up to 30 seconds. Rate returns to normal after 60 seconds without a 429.
+- If the budget table is unreachable, workers send nothing. Failing closed protects the cap; jobs stay queued.
+
+**30-second latency budget (portal → Salesforce, healthy system).**
+
+| Step | Budget |
+|---|---|
+| Portal save commits, job row visible | 0 s (same transaction) |
+| Worker pickup (`NOTIFY`, 1 s poll fallback) | up to 1 s |
+| Limiter wait (one 100 ms window, plus contention) | up to 0.2 s |
+| Salesforce API call (client timeout) | up to 5 s |
+| Retry backoff after the first failure | 2 s |
+| Second attempt: limiter + API | 0.2 s + 5 s |
+| Retry backoff after the second failure | 4 s |
+| Third attempt: limiter + API | 0.2 s + 5 s |
+
+First attempt succeeds: at most `1 + 0.2 + 5 = 6.2` s. Worst case with two failed attempts then success: `1 + 0.2 + 5 + 2 + 0.2 + 5 + 4 + 0.2 + 5 = 22.6` s, which is under 30 s with 7.4 s to spare. A fourth attempt would break the target, and is covered by alerting (section 11) instead of by the budget.
+
+**Salesforce → portal.** Our part is the handler: signature check, one transaction, acknowledge. Budget 2 s (handler timeout). Delivery time inside Salesforce is outside our control; the 28 seconds left over is the margin for it.
 
 ## 7. Same-record conflict rule
 

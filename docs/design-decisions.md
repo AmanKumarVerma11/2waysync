@@ -10,6 +10,12 @@ This file records the important choices behind the system design. It is a concis
 - Every Salesforce API request counts against the shared limit, including retries and recovery reads.
 - Recovery arithmetic assumes one outbound request per portal edit as a conservative baseline. Batching or merging repeated edits can reduce the actual call count.
 
+## Worker concurrency and rate limiting
+
+- Jobs are claimed with `FOR UPDATE SKIP LOCKED`; per record, only the oldest unfinished job is eligible, so same-record updates are delivered in order.
+- Shared limiter in PostgreSQL: 6 requests per 100 ms window = 60/s. Short windows keep any sliding second at no more than 66, under the 100 cap. 429 sets a shared `backoff_until`. If the limiter is unreachable, send nothing.
+- Latency budget for the 30 s target: worst case with two failed attempts is 22.6 s (1 + 0.2 + 5 + 2 + 0.2 + 5 + 4 + 0.2 + 5).
+
 ## Event payload and ordering
 
 - Normal Salesforce webhook payloads contain changed fields only.
