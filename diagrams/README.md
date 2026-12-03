@@ -74,9 +74,13 @@ Shows the distinct handling for Salesforce-originated changes, portal-originated
 ```mermaid
 flowchart TD
   A["Incoming field change"] --> B{"Origin?"}
-  B -->|"Salesforce webhook / recovery"| C["Compare source timestamp with stored field timestamp"]
+  B -->|"Salesforce webhook"| C["Compare (timestamp, source rank, tiebreak ID) with stored field order"]
+  B -->|"Salesforce recovery read"| R{"Value differs from sf_base_value?"}
+  R -->|"No"| S["Not a change; ignore"]
+  R -->|"Yes"| C
   C --> D{"Does incoming change win?"}
   D -->|"No"| E["Append history: not_applied"]
+  E --> E2["Enqueue corrective job with portal winning value"]
   D -->|"Yes"| F["Apply field + append history"]
   F --> G["Do not enqueue outbound job"]
 
@@ -105,9 +109,10 @@ flowchart TD
   D --> E["Salesforce API recovers"]
   E --> F["Query changed records since LastModifiedDate checkpoint"]
   F --> G["Read pages of 200; persist page before advancing checkpoint"]
-  G --> H["Reconcile fields using value + timestamp and normal conflict rule"]
-  H --> I["Send outbound jobs through shared 60 req/s limiter"]
-  I --> J["429: reduce rate immediately; retain work"]
+  G --> H["Reconcile: only fields that differ from sf_base_value are Salesforce changes"]
+  H --> H2["Re-check backlog jobs; mark superseded where they lost"]
+  H2 --> I["Fresh lane first, backlog gets the rest, through shared 60 req/s limiter"]
+  I --> J["429: shared backoff; retain work"]
   J --> I
-  I --> K["Drain backlog; monitor queue depth and oldest job age"]
+  I --> K["Drain backlog; monitor fresh-lane job age, error rate and drain ETA"]
 ```

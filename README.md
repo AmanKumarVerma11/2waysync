@@ -19,12 +19,15 @@ No application code is included: the assignment makes code optional and focuses 
 - One backend service with separate webhook-handler and sync-worker roles.
 - PostgreSQL is the durable store and queue boundary.
 - Portal-originated changes create durable outbound jobs; Salesforce-originated changes never create outbound jobs.
-- Per-field last-write-wins ordering, with an explicit portal-side optimistic concurrency check.
-- A shared Salesforce API limiter targets 60 requests/second under the 100 requests/second cap.
+- Per-field last-write-wins on a strict total order (timestamp, source rank, tiebreak ID), with a portal-side optimistic concurrency check and a corrective job so both sides converge.
+- Outage recovery diffs against the last value known to be in Salesforce (`sf_base_value`), because `LastModifiedDate` is record-level.
+- Contact jobs wait for their customer's Salesforce ID; inbound contacts can arrive before their customer.
+- A shared PostgreSQL limiter allows 6 requests per 100 ms window (60/s, never more than 66 in any second) under the 100/s cap.
+- After an outage: reconcile first, then drain, with a fresh lane served ahead of the backlog (baseline drain 180 minutes).
 
 ## Assignment
 
-The original assignment asks for a few-page design document, the full unedited AI chat history, and a Git repository retaining every commit. The chat-history export will be added separately once supplied.
+The original assignment asks for a few-page design document, the full unedited AI chat history, and a Git repository retaining every commit. The chat history is linked from [chat-history](chat-history/README.md). The commit history records each design revision as its own commit.
 
 ## Walkthrough
 
