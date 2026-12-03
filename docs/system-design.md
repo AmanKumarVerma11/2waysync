@@ -91,7 +91,7 @@ This order addresses identity, correctness and durability before throughput tuni
 | `records` | `id`, `object_type`, `salesforce_id`, current field values, per-field version and source timestamp, per-field `sf_base_value` | Current portal copy and identity mapping. `sf_base_value` is the last value we know Salesforce holds for that field |
 | `field_history` | `record_id`, `field_name`, old/new value, actor, source, timestamp, status, related job ID | Append-only history of accepted and losing edits |
 | `processed_events` | `event_id`, received time, outcome | Deduplicate Salesforce webhook event IDs |
-| `outbound_jobs` | `job_id`, record ID, changed fields, source history IDs, status (`pending`, `blocked`, `complete`, `superseded`, `dead`), attempts, next retry time, `depends_on_job_id` | Durable portal-to-Salesforce work queue |
+| `outbound_jobs` | `job_id`, record ID, changed fields, source history IDs, status (`pending`, `blocked`, `complete`, `superseded`, `dead`), lane (`fresh` or `backlog`), attempts, next retry time, `depends_on_job_id` | Durable portal-to-Salesforce work queue |
 | `sync_checkpoints` | object type, last fully processed `LastModifiedDate`, page cursor | Resume outage reconciliation safely |
 
 Customer and contact records share the record model but retain their object type and allowed fields. A contact stores both the portal `customer_id` (nullable while `parent_pending`) and the raw `customer_salesforce_id`. The portal record ID is stable; `salesforce_id` is nullable until Salesforce creation succeeds.
@@ -250,6 +250,27 @@ At 60 requests/second, if those reads use the entire API budget first:
 `2,160 ÷ 60 = 36 seconds`
 
 These reads share the same Salesforce API limit with outbound writes.
+
+### Drain order and priority lanes
+
+Draining 432,000 jobs in arrival order would put every new edit behind roughly three hours of backlog and break the 30-second target for all of it. Two rules prevent that.
+
+**Rule 1: reconcile before draining backlog.** When the Salesforce API is reachable again:
+
+1. Run the recovery reads (section 8) until the checkpoint reaches the time the API came back. During this phase the backlog lane sends nothing.
+2. Re-check every backlog job against the reconciled state. A job whose field lost to a Salesforce change is marked `superseded` and a corrective job is created if needed (section 7).
+3. Only then drain the backlog lane.
+
+Sending first and reconciling later would let stale outage-time portal edits overwrite Salesforce changes we have not yet seen. The 36-second read phase below is small enough that this adds almost no delay.
+
+**Rule 2: two lanes, fresh first.** `outbound_jobs` has a `lane` column:
+
+- `fresh`: created while the API is healthy and younger than 30 seconds.
+- `backlog`: created during the outage, or older than 30 seconds when drained.
+
+The limiter serves the fresh lane first, up to the full 60 requests/second, and the backlog lane gets whatever is left. New edits arrive at 20/s, so the backlog lane gets `60 − 20 = 40` requests/second, the same 40 jobs/s used in the baseline above. Recovery time is unchanged at `432,000 ÷ 40 = 10,800 s = 180 min`, and fresh edits keep the 30-second target throughout.
+
+Limits of this rule: per-record order (section 6) still holds, so a fresh edit on a record that still has older jobs queued waits for them. Where the fresh edit changes the same field as an older queued job, the older job is marked `superseded` (last write wins), which removes the wait. A fresh edit to a record whose create job is still in the backlog is delayed until that create is sent. Both effects are expected to touch only a small share of fresh edits.
 
 ### Simplified combined estimate
 

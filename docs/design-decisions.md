@@ -59,6 +59,12 @@ This file records the important choices behind the system design. It is a concis
 - Recovery reads for 432,000 records at 200/page require 2,160 requests, or 36 seconds if they use all 60 requests/second.
 - Simplified sequential combined estimate: 180.9 minutes, with assumptions documented in the system design.
 
+## Outage drain order
+
+- Reconcile first: recovery reads finish and backlog jobs are re-checked before any backlog job is sent.
+- Two lanes: `fresh` jobs are served first, `backlog` gets the rest. With 20 fresh edits/s the backlog still gets 40/s, so the 180-minute baseline is unchanged while new edits keep the 30-second target.
+- Same-field fresh edits supersede older queued jobs; a fresh edit on a record whose create is still in the backlog has to wait for it.
+
 ## Assumptions requiring confirmation
 
 1. Salesforce can query records changed since `LastModifiedDate` across the outage window.
