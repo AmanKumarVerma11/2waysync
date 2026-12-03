@@ -297,13 +297,19 @@ This is a simplified sequential estimate, not a strict upper bound. A concurrent
 
 ## 11. Three metrics and alert thresholds
 
-| Metric | Alert threshold | Why it matters |
-|---|---|---|
-| Outbound queue depth | More than 1,800 jobs for 2 minutes | Indicates sustained backlog growth |
-| Oldest pending job age | More than 30 seconds for 1 minute | Directly signals risk to the normal sync SLA |
-| Salesforce API error/429 rate | More than 5% for 5 minutes | Indicates Salesforce failures or rate limiting |
+The three numbers to watch. "Page" means calling the on-call integration engineer; "warn" means a chat message only.
+
+| Metric | Warn | Page | Why this value |
+|---|---|---|---|
+| Oldest `fresh`-lane job age | More than 15 s for 1 min | More than 20 s for 1 min | The worst-case budget with two failed attempts is 22.6 s (section 6) and the target is 30 s. Above 20 s, retries are eating the margin before the target is lost |
+| Salesforce API error rate (5xx, timeouts, 429) | More than 2% for 5 min | More than 5% for 5 min | Separates a degrading API or a rate-limit problem from the normal trickle of single failures |
+| Backlog drain ETA (`backlog` depth ÷ (60 − fresh arrival rate)) | More than 200 min | More than 240 min, or depth not falling for 15 min with the API healthy | 240 min is about 1.3 times the 180-minute baseline, enough to show the drain has stalled or the edit rate is above the assumption |
 
 A 429 response triggers an immediate rate reduction; do not wait for the five-minute alert window.
+
+**Outage mode.** After 30 consecutive failed Salesforce calls, or 60 seconds with no successful call, declare the API down and page once ("Salesforce API unreachable"). While down, the age and ETA alerts are suppressed, because they fire by design. They resume 5 minutes after the first healthy response. Queue depth is no longer an alert on its own: it is a normal part of an outage, and its meaning is carried by the drain ETA.
+
+**Ticket-level signals (no page):** any `dead` job; recovery checkpoint older than 10 minutes while the API is healthy; webhook 5xx rate above 1% over 5 minutes; any `parent_pending` contact older than 1 minute; a rising `close_call` or `not_applied` rate.
 
 ## 12. Out of scope
 

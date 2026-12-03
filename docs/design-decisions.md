@@ -71,6 +71,12 @@ This file records the important choices behind the system design. It is a concis
 - Two lanes: `fresh` jobs are served first, `backlog` gets the rest. With 20 fresh edits/s the backlog still gets 40/s, so the 180-minute baseline is unchanged while new edits keep the 30-second target.
 - Same-field fresh edits supersede older queued jobs; a fresh edit on a record whose create is still in the backlog has to wait for it.
 
+## Monitoring
+
+- Three numbers: fresh-lane oldest job age (page at 20 s), Salesforce error/429 rate (page at 5%), backlog drain ETA (page at 240 min).
+- The old 1,800-job queue-depth alert was dropped: it fires by design during an outage and had no derivation.
+- Outage mode (30 consecutive failures or 60 s without success) pages once and suppresses age/ETA alerts until 5 minutes after recovery.
+
 ## Assumptions requiring confirmation
 
 1. Salesforce can query records changed since `LastModifiedDate` across the outage window.
