@@ -1,0 +1,235 @@
+# System Design: Two-Way Salesforce ↔ Tequity Portal Sync
+
+## 1. Assumptions and open questions
+
+| Area | Working assumption | If the assumption is wrong |
+|---|---|---|
+| Peak traffic | 20 edits/second; quiet traffic is 2 edits/second | Recalculate queue capacity and recovery time using the measured peak |
+| Salesforce webhook body | Changed fields only, as in the sample | If Salesforce sends the full record, compare it with stored values and process only fields that actually changed |
+| Salesforce outage recovery | We can query records changed since a saved `LastModifiedDate` checkpoint | If this is unavailable, changes whose webhooks were lost during the outage may not be recoverable |
+| Portal edit timestamp | PostgreSQL assigns the timestamp when the save is accepted | If the business needs client-side event time, it must be sent and validated separately |
+| Clock skew | Clocks differ by no more than one second | Larger skew requires clock monitoring or a different ordering source |
+| Tie-breaking | If timestamps differ by no more than one second, Salesforce wins | Confirm this policy with the client |
+| Same-field portal concurrency | Portal saves use an expected per-field version; stale saves are rejected | If the portal cannot provide the expected version, same-side concurrent edits need another explicit conflict policy |
+| Salesforce conditional update | Salesforce supports a conditional update that rejects a write if the record changed since our check | If unsupported, a race remains between our stale-job check and the API write; we can narrow the window and reconcile afterward, but cannot guarantee that a newer Salesforce edit is never overwritten |
+| Record identity | Salesforce supports an external-ID field containing the portal record ID | Without it, simultaneous creates can produce duplicate records and need a separate reconciliation process |
+| Create webhook | The create webhook includes all fields required to create the portal record | Otherwise fetch the full Salesforce record through the shared API limiter |
+| Webhook authentication | Salesforce signs requests with a shared secret using HMAC-SHA256 in `X-Webhook-Signature` | Confirm the exact signature scheme and rotation process with the Salesforce integration owner |
+
+These are explicit design assumptions, not guaranteed Salesforce capabilities. Confirm the conditional-update and recovery-query assumptions before implementation.
+
+## 2. Systems, call directions, network boundary and interfaces
+
+There are two independent systems and databases:
+
+- **Salesforce CRM:** sales users create and edit customers and contacts.
+- **Tequity Operations Portal:** finance and customer-success users create and edit the same records in our application and PostgreSQL.
+
+The only system-to-system network path is HTTPS over the public internet. Users work only in their own system.
+
+We run one backend service with two roles: a webhook handler and a sync worker. They share PostgreSQL. The durable `outbound_jobs` table is the boundary between accepting a portal edit and delivering it to Salesforce.
+
+### Interfaces
+
+| Direction | Interface | Purpose |
+|---|---|---|
+| Salesforce → Portal | `POST /webhooks/salesforce` over HTTPS | Receives Salesforce record-change webhooks |
+| Salesforce → Portal | `X-Webhook-Signature` header | HMAC-SHA256 request authentication |
+| Portal → Salesforce | `POST /services/data/{version}/sobjects/{ObjectName}/` | Create a Salesforce record |
+| Portal → Salesforce | `PATCH /services/data/{version}/sobjects/{ObjectName}/{SalesforceRecordId}` | Update a Salesforce record |
+
+The Salesforce REST paths are representative record create/update endpoints; the API version and exact object mapping are deployment configuration.
+
+### Architecture
+
+```mermaid
+flowchart LR
+  subgraph SF["Salesforce CRM"]
+    SU["Sales user"]
+    SDB[("Salesforce database")]
+    SAPI["Salesforce record API"]
+    SU --> SDB
+    SDB --> SAPI
+  end
+
+  subgraph OURS["Tequity Operations Portal — our side"]
+    PU["Portal user"]
+    APP["Portal application"]
+    WH["Webhook handler"]
+    WORKER["Sync worker"]
+    DB[("PostgreSQL")]
+    JOBS[("outbound_jobs")]
+    PU --> APP
+    APP --> DB
+    APP --> JOBS
+    WH --> DB
+    JOBS --> WORKER
+    WORKER --> DB
+  end
+
+  SDB -->|"HTTPS webhook"| WH
+  WORKER -->|"HTTPS create / update API"| SAPI
+```
+
+## 3. Subproblems and implementation order
+
+1. **Record identity and persistence:** define customer/contact keys and the Salesforce-to-portal ID mapping.
+2. **Audit history:** persist every accepted field change and its actor/time.
+3. **Inbound webhook correctness:** authenticate, deduplicate and order events before applying fields.
+4. **Outbound durability:** atomically save portal edits and their outbound jobs.
+5. **Conflict and loop rules:** make field-level decisions and prevent echo events from becoming new work.
+6. **Rate limiting and recovery:** enforce the Salesforce cap and drain durable work after an outage.
+7. **Monitoring:** expose queue age/depth and Salesforce API health.
+
+This order addresses identity, correctness and durability before throughput tuning.
+
+## 4. Data stored
+
+| Table | Important fields | Purpose |
+|---|---|---|
+| `records` | `id`, `object_type`, `salesforce_id`, current field values, per-field version and source timestamp | Current portal copy and identity mapping |
+| `field_history` | `record_id`, `field_name`, old/new value, actor, source, timestamp, status, related job ID | Append-only history of accepted and losing edits |
+| `processed_events` | `event_id`, received time, outcome | Deduplicate Salesforce webhook event IDs |
+| `outbound_jobs` | `job_id`, record ID, changed fields, source history IDs, status, attempts, next retry time | Durable portal-to-Salesforce work queue |
+| `sync_checkpoints` | object type, last fully processed `LastModifiedDate`, page cursor | Resume outage reconciliation safely |
+
+Customer and contact records share the record model but retain their object type and allowed fields. The portal record ID is stable; `salesforce_id` is nullable until Salesforce creation succeeds.
+
+Field history is append-only. When an outbound job becomes superseded, do not rewrite or delete its original history row. Append a new history row that records the superseding outcome and references the relevant original history/job.
+
+For an inbound webhook, the record update, field-history rows and processed event ID commit in one PostgreSQL transaction. For an accepted portal edit, the record update, history rows and outbound job commit in one transaction. The Salesforce API call happens outside the database transaction.
+
+## 5. Inbound path: Salesforce webhook to PostgreSQL
+
+1. Salesforce sends the webhook to `POST /webhooks/salesforce` over HTTPS.
+2. Verify `X-Webhook-Signature` using the shared HMAC-SHA256 secret. Reject an invalid signature.
+3. Check `eventId` in `processed_events`. If already processed, acknowledge it without applying it again.
+4. Resolve the portal record by Salesforce ID (or external portal ID for creates).
+5. For each changed field, compare the incoming event timestamp and source with the stored per-field ordering metadata.
+6. Apply winning fields and append history. Record losing edits as `not_applied` so the attempted change is not silently lost.
+7. Persist the processed event ID and field updates in the same transaction.
+8. Acknowledge the webhook after the transaction commits.
+
+If a create webhook arrives for an unknown Salesforce record, create the portal record and its ID mapping. If the event does not contain all required fields, fetch the full record through the shared Salesforce API limiter.
+
+**Important:** applying any change received from a Salesforce webhook must never enqueue an outbound Salesforce job.
+
+## 6. Outbound path: portal edit to Salesforce
+
+1. A portal user submits an edit. The authenticated portal user supplies the actor identity; PostgreSQL assigns the accepted-save timestamp.
+2. The update includes the expected version for each edited field. If a field version is stale, reject that field's save, show the user the current value/actor/time, and record the losing attempt as `not_applied`.
+3. In one transaction, apply accepted fields, append field-history rows and create an `outbound_jobs` row.
+4. The worker reads pending jobs and checks whether each queued field edit still wins against newer stored field state.
+5. If a newer edit superseded the job, mark the job `superseded`, do not send it, and append a new history row recording that outcome. Do not mutate the original history row.
+6. Otherwise send a create or update through Salesforce's official record API, using a shared rate limiter for every Salesforce API call, including retries and recovery reads.
+7. On success, mark the job complete and persist the Salesforce ID for a newly created record. On transient failure, retain the job and retry with backoff. A Salesforce 429 response immediately reduces the sending rate.
+
+For portal-created records, create the local record first and enqueue a create job. Later updates wait behind that create job. When the create response returns, save the Salesforce ID mapping.
+
+A shared limiter targets **60 Salesforce API requests/second**, leaving headroom below the hard **100 requests/second** cap. All worker instances share the same limiter.
+
+## 7. Same-record conflict rule
+
+Conflict resolution is per field, not per record. Changes to different fields both survive.
+
+For the same field, use field-level last-write-wins (LWW) based on the source timestamp:
+
+- Salesforce uses webhook `occurredAt`.
+- Portal uses the PostgreSQL timestamp assigned when the save is accepted.
+- If timestamps are within one second, Salesforce wins.
+
+The losing edit is retained in `field_history` with status `not_applied`; it is not discarded. For two concurrent portal saves, the expected per-field version allows only the first save against that version to be accepted. The second stale save is rejected and shown the current value and its actor/time.
+
+The outbound worker rechecks whether a queued portal edit is still current immediately before sending it. The design assumes Salesforce can conditionally reject an update if the record changed after our check. If Salesforce cannot do this, a Salesforce edit can race with the outbound API call; post-write reconciliation reduces the risk but cannot fully prevent a stale overwrite.
+
+## 8. Duplicate and out-of-order events
+
+**Duplicate webhook:** use Salesforce `eventId` as the idempotency key in `processed_events`. A repeated event ID is acknowledged as already processed.
+
+**Out-of-order webhook:** compare the event's `occurredAt` with the stored timestamp for each changed field. An older event cannot overwrite a newer field value. Record the losing edit as `not_applied`.
+
+**Outage recovery query:** recovery results may not have webhook event IDs. Use the field value and source timestamp as a reconciliation check: the same value with the same timestamp is a no-op. A different value or timestamp goes through the normal field-level ordering and history rules. Do not treat same value with a newer timestamp as an exact duplicate.
+
+Recovery queries use a saved `LastModifiedDate` checkpoint, page by page. Advance the checkpoint only after a page is fully persisted, and use an overlap window so a boundary update is not missed. This depends on Salesforce exposing a reliable query for records changed during the outage.
+
+## 9. Sync-loop prevention
+
+Consider this sequence:
+
+- Portal changes city to **Noida** at 10:05:00.
+- Salesforce is then changed to **Pune** at 10:05:01.
+- The echo of the portal's **Noida** update arrives at 10:05:02.
+
+The Noida echo must be identified and dropped. It must not be applied over Pune, create a history row as a new user edit, or enqueue another outbound job.
+
+Use an integration-user identity together with an outbound job/correlation match. If Salesforce can return a correlation ID, match it to the originating job. If it cannot, match the integration-user event against the recently sent record, fields and values. Integration-user identity alone is not sufficient.
+
+**Main loop rule:** any change applied from a Salesforce webhook or Salesforce recovery query never creates an outbound job. Only an accepted portal-originated edit creates an outbound job.
+
+## 10. Six-hour Salesforce outage and recovery arithmetic
+
+Pending outbound jobs are stored in PostgreSQL, not in worker memory. A process restart therefore does not lose queued work. Failed calls remain pending with attempt count and next retry time.
+
+Assumptions:
+
+- Peak portal edit rate: **20 edits/second**.
+- Salesforce API target: **60 requests/second**.
+- Salesforce outage: **6 hours = 21,600 seconds**.
+- Recovery query page size: **200 changed records**.
+- Conservative calculation: every portal edit requires one outbound Salesforce request. Batching or merging repeated edits could reduce the number of calls.
+
+### Outbound backlog
+
+`20 edits/s × 21,600 s = 432,000 edits`
+
+When Salesforce returns, new edits continue at 20/s while outbound work can be sent at 60 requests/s. Net backlog reduction is:
+
+`60 − 20 = 40 jobs/s`
+
+`432,000 ÷ 40 = 10,800 seconds = 180 minutes`
+
+**180 minutes is a baseline estimate, not a worst-case guarantee.** Merging or superseding repeated edits can make recovery shorter. Recovery reads, retries, other Salesforce API calls, rate-limit responses or a higher-than-assumed edit rate can make it longer.
+
+### Recovery reads
+
+At most 432,000 Salesforce-side changed records are assumed for the outage window:
+
+`432,000 records ÷ 200 records/page = 2,160 page requests`
+
+At 60 requests/second, if those reads use the entire API budget first:
+
+`2,160 ÷ 60 = 36 seconds`
+
+These reads share the same Salesforce API limit with outbound writes.
+
+### Simplified combined estimate
+
+For illustration, assume the recovery reads consume the full 60 requests/second first, while portal edits continue arriving at 20/s:
+
+- New edits during 36 seconds of reads: `20 × 36 = 720`
+- Backlog after reads: `432,000 + 720 = 432,720`
+- Subsequent net drain: `432,720 ÷ (60 − 20) = 10,818 seconds`
+- Add the 36 seconds of reads: `10,818 + 36 = 10,854 seconds = 180.9 minutes`
+
+This is a simplified sequential estimate, not a strict upper bound. A concurrent scheduler may interleave reads and writes differently. Retries and other API calls can extend the time. The 30-second sync SLA applies only while both systems are operational; outage catch-up has this separate drain target.
+
+## 11. Three metrics and alert thresholds
+
+| Metric | Alert threshold | Why it matters |
+|---|---|---|
+| Outbound queue depth | More than 1,800 jobs for 2 minutes | Indicates sustained backlog growth |
+| Oldest pending job age | More than 30 seconds for 1 minute | Directly signals risk to the normal sync SLA |
+| Salesforce API error/429 rate | More than 5% for 5 minutes | Indicates Salesforce failures or rate limiting |
+
+A 429 response triggers an immediate rate reduction; do not wait for the five-minute alert window.
+
+## 12. Out of scope
+
+- Deletes.
+- Salesforce login screens or authentication UI.
+- Portal visual UI design.
+- A second region.
+- Load testing against real Salesforce.
+- Building a production-ready service for this exercise.
+
+If implementation is added later, use a fake CRM rather than real Salesforce, as the assignment requests.
