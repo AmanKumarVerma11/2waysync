@@ -15,6 +15,7 @@
 | Record identity | Salesforce supports an external-ID field containing the portal record ID | Without it, simultaneous creates can produce duplicate records and need a separate reconciliation process |
 | Create webhook | The create webhook includes all fields required to create the portal record | Otherwise fetch the full Salesforce record through the shared API limiter |
 | Salesforce field-level change time | Salesforce Field History (or an equivalent audit) gives exact per-field change times for the 6-hour window | If not, only record-level `LastModifiedDate` is available. Use it as an upper bound, favour Salesforce, and mark the decision `approximate_timestamp` |
+| Webhook timestamp and retry window | Each delivery attempt carries a fresh `X-Webhook-Timestamp` that is covered by the signature, and Salesforce stops retrying within 7 days | If retries reuse the original timestamp, the 5-minute window would reject legitimate late retries; widen it and rely on `eventId`. If retries last longer than 7 days, extend `processed_events` retention to match |
 | Webhook authentication | Salesforce signs requests with a shared secret using HMAC-SHA256 in `X-Webhook-Signature` | Confirm the exact signature scheme and rotation process with the Salesforce integration owner |
 
 These are explicit design assumptions, not guaranteed Salesforce capabilities. Confirm the conditional-update and recovery-query assumptions before implementation.
@@ -90,7 +91,7 @@ This order addresses identity, correctness and durability before throughput tuni
 |---|---|---|
 | `records` | `id`, `object_type`, `salesforce_id`, current field values, per-field version and source timestamp, per-field `sf_base_value` | Current portal copy and identity mapping. `sf_base_value` is the last value we know Salesforce holds for that field |
 | `field_history` | `record_id`, `field_name`, old/new value, actor, source, timestamp, status, related job ID | Append-only history of accepted and losing edits |
-| `processed_events` | `event_id`, received time, outcome | Deduplicate Salesforce webhook event IDs |
+| `processed_events` | `event_id`, received time, outcome | Deduplicate Salesforce webhook event IDs; kept 7 days (see assumptions) |
 | `outbound_jobs` | `job_id`, record ID, changed fields, source history IDs, status (`pending`, `blocked`, `complete`, `superseded`, `dead`), lane (`fresh` or `backlog`), attempts, next retry time, `depends_on_job_id` | Durable portal-to-Salesforce work queue |
 | `sync_checkpoints` | object type, last fully processed `LastModifiedDate`, page cursor | Resume outage reconciliation safely |
 
@@ -103,7 +104,7 @@ For an inbound webhook, the record update, field-history rows and processed even
 ## 5. Inbound path: Salesforce webhook to PostgreSQL
 
 1. Salesforce sends the webhook to `POST /webhooks/salesforce` over HTTPS.
-2. Verify `X-Webhook-Signature` using the shared HMAC-SHA256 secret. Reject an invalid signature.
+2. Verify `X-Webhook-Signature` using the shared HMAC-SHA256 secret over the timestamp header plus the body. Reject an invalid signature. Also reject a request whose `X-Webhook-Timestamp` is more than 5 minutes from our clock, so a captured request cannot be replayed later. Salesforce re-signs with a fresh timestamp on each delivery attempt (assumption below), so late retries are still accepted. A replay inside the window is caught by the `eventId` check in step 3.
 3. Check `eventId` in `processed_events`. If already processed, acknowledge it without applying it again.
 4. Resolve the portal record by Salesforce ID (or external portal ID for creates).
 5. For each changed field, compare the incoming event timestamp and source with the stored per-field ordering metadata.
@@ -126,6 +127,17 @@ If a create webhook arrives for an unknown Salesforce record, create the portal 
 7. On success, mark the job complete, set `sf_base_value` for each sent field to the value sent, and persist the Salesforce ID for a newly created record. On transient failure, retain the job and retry with backoff. A Salesforce 429 response immediately reduces the sending rate.
 
 For portal-created records, create the local record first and enqueue a create job. Later updates wait behind that create job. When the create response returns, save the Salesforce ID mapping.
+
+**Failure classification and dead jobs.** Every failed Salesforce response is classified before anything is retried:
+
+| Response | Class | Action |
+|---|---|---|
+| Timeout, network error, 5xx | Transient | Keep the job `pending`; retry after 2 s, 4 s, 8 s and so on, with jitter, capped at 5 minutes |
+| 429 | Rate limit | Set the shared `backoff_until` (section 6) and retry; does not count as a failed attempt |
+| Conditional-update failure / 409 (record changed in Salesforce) | Conflict | Not an error. Re-read the record through the limiter, run the normal reconciliation (section 8), then re-evaluate the job. Often it becomes `superseded` |
+| 400, 403, 404 on a valid job, or any other 4xx | Permanent | Mark the job `dead` immediately, append a history row with the response, and alert |
+
+A job also becomes `dead` after 20 consecutive transient failures with the API otherwise healthy, which usually means a poison payload. A `dead` job does not block later jobs for the same record, except jobs that depend on it (blocked contacts of a dead customer create). The portal shows the affected field as "not synced". Support can fix the cause and replay the job with an audit entry; the replay creates a new job rather than rewriting the old row, so history stays append-only.
 
 **Parent/child dependency (contact → customer).** A contact belongs to a customer, and Salesforce needs the customer's Salesforce ID to create or update the contact's customer link.
 

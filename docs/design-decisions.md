@@ -33,6 +33,12 @@ This file records the important choices behind the system design. It is a concis
 - Inbound Salesforce event application, history append and processed-event ID commit atomically.
 - Field history is append-only. Superseding a job does not mutate the original history row; append a separate row recording the superseding outcome.
 
+## Failures and replay protection
+
+- Failed Salesforce calls are classified: transient (retry with backoff), 429 (shared backoff), conflict/409 (reconcile and re-evaluate, not an error), permanent 4xx (job goes `dead` at once, with alert).
+- 20 consecutive transient failures on a healthy API also make a job `dead`. Dead jobs do not block other fields of the record; replay creates a new job.
+- Webhooks must carry a signed timestamp within 5 minutes of our clock; `eventId` dedupe (kept 7 days) covers replays inside that window.
+
 ## Parent/child records
 
 - A contact's outbound job is `blocked` until its customer has a Salesforce ID; it then becomes `pending`.
