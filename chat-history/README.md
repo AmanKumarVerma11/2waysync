@@ -6,7 +6,7 @@ This folder links to the original ChatGPT conversation used for the Salesforce â
 
 - **Conversation:** Salesforce â†” Tequity two-way sync system design
 - **Format:** Original ChatGPT shared conversation
-- **Link:** https://chatgpt.com/share/6b10b451-7f5c-83e8-8ae5-7b9df348e931
+- **Link:** https://chatgpt.com/share/6b10b95f-912c-83ee-bf00-5e78beaafd2e
 
 The shared conversation is provided as-is. It is not rewritten or condensed in this repository.
 
