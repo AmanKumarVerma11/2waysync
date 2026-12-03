@@ -33,6 +33,12 @@ This file records the important choices behind the system design. It is a concis
 - Inbound Salesforce event application, history append and processed-event ID commit atomically.
 - Field history is append-only. Superseding a job does not mutate the original history row; append a separate row recording the superseding outcome.
 
+## Scale and retention
+
+- Sizing assumption: 5 edits/s average across both sides, 1.5 fields per edit, giving 648,000 `field_history` rows/day (about 237 million/year).
+- `field_history` partitioned monthly and never deleted (cold partitions move to cheaper storage); `processed_events` partitioned daily with a 7-day window; completed jobs archived after 30 days.
+- Initial load assumes records already exist on both sides: 25,000 read pages at 60/s is about 7 minutes. Creating 5 million records through the API would take about 23.1 hours, so it would run as a separate throttled backlog-lane job.
+
 ## Failures and replay protection
 
 - Failed Salesforce calls are classified: transient (retry with backoff), 429 (shared backoff), conflict/409 (reconcile and re-evaluate, not an error), permanent 4xx (job goes `dead` at once, with alert).

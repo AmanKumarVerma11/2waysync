@@ -101,6 +101,33 @@ Field history is append-only. When an outbound job becomes superseded, do not re
 
 For an inbound webhook, the record update, field-history rows and processed event ID commit in one PostgreSQL transaction. For an accepted portal edit, the record update, history rows and outbound job commit in one transaction. The Salesforce API call happens outside the database transaction.
 
+### Scale at 5 million records
+
+Assumption: average traffic is 5 edits/second across both sides (between the quiet 2/s and peak 20/s), and an edit touches 1.5 fields on average. Each changed field is one `field_history` row.
+
+- History growth: `5 × 1.5 × 86,400 = 648,000` rows/day, about 19.4 million/month and `648,000 × 365 = 236.5 million` rows/year. This is the table that outgrows everything else.
+- `processed_events`: about 2.5 events/s inbound on average, so `2.5 × 86,400 × 7 ≈ 1.5 million` rows in the 7-day window, at most `20 × 86,400 × 7 ≈ 12.1 million` at sustained peak. Small.
+- `records` at 5 million rows is routine for PostgreSQL with the right indexes.
+
+Indexes:
+
+- `records`: unique on `salesforce_id`; primary key `id`.
+- `field_history`: `(record_id, field_name, created_at DESC)` for "who changed this field and when".
+- `outbound_jobs`: partial index on `(lane, created_at)` where status is `pending`, plus `(record_id, created_at)` for the per-record ordering check, so the queue stays fast however many completed rows exist.
+- `processed_events`: primary key on `event_id`.
+
+Retention:
+
+- `field_history` is partitioned monthly. History is never deleted, because dropping it counts as losing a change. Partitions older than 24 months move to cheaper storage but stay queryable.
+- `processed_events` is partitioned daily; dropping the partition older than 7 days is the cleanup.
+- `outbound_jobs` rows in `complete` or `superseded` status are archived after 30 days; their outcome is already in `field_history`.
+
+**Initial load (one-off, outside the live sync path).** Assumption: the 5 million records already exist on both sides and are matched by the external ID. The load only needs to fill `sf_base_value` and the ID mapping by reading Salesforce in pages of 200:
+
+`5,000,000 ÷ 200 = 25,000 page requests; 25,000 ÷ 60 = 416.7 s ≈ 7 minutes`
+
+If instead the portal had to create all 5 million records in Salesforce, one request each at the 60/s target would take `5,000,000 ÷ 60 = 83,333 s ≈ 23.1 hours`. That would be run as a separate throttled job in the backlog lane, never in front of live edits.
+
 ## 5. Inbound path: Salesforce webhook to PostgreSQL
 
 1. Salesforce sends the webhook to `POST /webhooks/salesforce` over HTTPS.
