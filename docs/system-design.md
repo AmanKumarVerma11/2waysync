@@ -9,7 +9,7 @@
 | Salesforce outage recovery | We can query records changed since a saved `LastModifiedDate` checkpoint | If this is unavailable, changes whose webhooks were lost during the outage may not be recoverable |
 | Portal edit timestamp | PostgreSQL assigns the timestamp when the save is accepted | If the business needs client-side event time, it must be sent and validated separately |
 | Clock skew | Clocks differ by no more than one second | Larger skew requires clock monitoring or a different ordering source |
-| Tie-breaking | If timestamps differ by no more than one second, Salesforce wins | Confirm this policy with the client |
+| Tie-breaking | Edits are ordered by the tuple (timestamp, source rank, tiebreak ID), with Salesforce ranked above the portal | Confirm with the client that Salesforce should win exact ties |
 | Same-field portal concurrency | Portal saves use an expected per-field version; stale saves are rejected | If the portal cannot provide the expected version, same-side concurrent edits need another explicit conflict policy |
 | Salesforce conditional update | Salesforce supports a conditional update that rejects a write if the record changed since our check | If unsupported, a race remains between our stale-job check and the API write; we can narrow the window and reconcile afterward, but cannot guarantee that a newer Salesforce edit is never overwritten |
 | Record identity | Salesforce supports an external-ID field containing the portal record ID | Without it, simultaneous creates can produce duplicate records and need a separate reconciliation process |
@@ -137,9 +137,14 @@ For the same field, use field-level last-write-wins (LWW) based on the source ti
 
 - Salesforce uses webhook `occurredAt`.
 - Portal uses the PostgreSQL timestamp assigned when the save is accepted.
-- If timestamps are within one second, Salesforce wins.
 
-The losing edit is retained in `field_history` with status `not_applied`; it is not discarded. For two concurrent portal saves, the expected per-field version allows only the first save against that version to be accepted. The second stale save is rejected and shown the current value and its actor/time.
+Compare edits as a strict total order on the tuple **(timestamp, source rank, tiebreak ID)**. Source rank puts Salesforce above the portal. The tiebreak ID is the Salesforce `eventId` or the portal history ID, compared lexicographically. Two edits are never "equal", so every replica reaches the same winner regardless of arrival order.
+
+A fixed "within one second, Salesforce wins" window is deliberately not used. It is not transitive: with edits at t=0 (portal), t=0.8 (Salesforce) and t=1.5 (portal), the winner would depend on which pair is compared first. Instead, when the two timestamps are within the assumed one-second clock skew, the decision still follows the total order, and the history row is flagged `close_call = true` so a human can review it.
+
+The losing edit is retained in `field_history` with status `not_applied`; it is not discarded.
+
+**Convergence after a loss.** A losing Salesforce edit leaves Salesforce holding a value the portal rejected. If the winning portal value is not already in Salesforce (it differs from `sf_base_value`), enqueue a corrective job to send the winning value. This job carries a portal-originated value, so it does not break the loop rule in section 9. Once it succeeds, `sf_base_value` equals the winner and any echo is a no-op. For two concurrent portal saves, the expected per-field version allows only the first save against that version to be accepted. The second stale save is rejected and shown the current value and its actor/time.
 
 The outbound worker rechecks whether a queued portal edit is still current immediately before sending it. The design assumes Salesforce can conditionally reject an update if the record changed after our check. If Salesforce cannot do this, a Salesforce edit can race with the outbound API call; post-write reconciliation reduces the risk but cannot fully prevent a stale overwrite.
 
@@ -175,7 +180,9 @@ The Noida echo must be identified and dropped. It must not be applied over Pune,
 
 Use an integration-user identity together with an outbound job/correlation match. If Salesforce can return a correlation ID, match it to the originating job. If it cannot, match the integration-user event against the recently sent record, fields and values. Integration-user identity alone is not sufficient.
 
-**Main loop rule:** any change applied from a Salesforce webhook or Salesforce recovery query never creates an outbound job. Only an accepted portal-originated edit creates an outbound job.
+**Main loop rule:** any change applied from a Salesforce webhook or Salesforce recovery query never creates an outbound job. Only an accepted portal-originated edit creates an outbound job, and the one corrective job from section 7, which re-sends the portal's winning value after a Salesforce edit lost. That job stops once `sf_base_value` equals the winner, because the echo then carries no change.
+
+**Backstop:** an incoming value equal to the stored current value is a no-op. It creates no history row and no job, so even an unrecognised echo cannot start a cycle.
 
 ## 10. Six-hour Salesforce outage and recovery arithmetic
 
