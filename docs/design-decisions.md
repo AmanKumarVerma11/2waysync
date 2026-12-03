@@ -27,6 +27,12 @@ This file records the important choices behind the system design. It is a concis
 - Inbound Salesforce event application, history append and processed-event ID commit atomically.
 - Field history is append-only. Superseding a job does not mutate the original history row; append a separate row recording the superseding outcome.
 
+## Parent/child records
+
+- A contact's outbound job is `blocked` until its customer has a Salesforce ID; it then becomes `pending`.
+- An inbound contact whose customer has not arrived is stored with `parent_pending = true`, resolved when the customer webhook arrives or after a 10-second fetch through the shared limiter.
+- No foreign key on the Salesforce ID; the portal link is resolved lazily.
+
 ## Loop prevention
 
 - Only accepted portal-originated edits create outbound jobs.

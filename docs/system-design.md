@@ -91,10 +91,10 @@ This order addresses identity, correctness and durability before throughput tuni
 | `records` | `id`, `object_type`, `salesforce_id`, current field values, per-field version and source timestamp, per-field `sf_base_value` | Current portal copy and identity mapping. `sf_base_value` is the last value we know Salesforce holds for that field |
 | `field_history` | `record_id`, `field_name`, old/new value, actor, source, timestamp, status, related job ID | Append-only history of accepted and losing edits |
 | `processed_events` | `event_id`, received time, outcome | Deduplicate Salesforce webhook event IDs |
-| `outbound_jobs` | `job_id`, record ID, changed fields, source history IDs, status, attempts, next retry time | Durable portal-to-Salesforce work queue |
+| `outbound_jobs` | `job_id`, record ID, changed fields, source history IDs, status (`pending`, `blocked`, `complete`, `superseded`, `dead`), attempts, next retry time, `depends_on_job_id` | Durable portal-to-Salesforce work queue |
 | `sync_checkpoints` | object type, last fully processed `LastModifiedDate`, page cursor | Resume outage reconciliation safely |
 
-Customer and contact records share the record model but retain their object type and allowed fields. The portal record ID is stable; `salesforce_id` is nullable until Salesforce creation succeeds.
+Customer and contact records share the record model but retain their object type and allowed fields. A contact stores both the portal `customer_id` (nullable while `parent_pending`) and the raw `customer_salesforce_id`. The portal record ID is stable; `salesforce_id` is nullable until Salesforce creation succeeds.
 
 Field history is append-only. When an outbound job becomes superseded, do not rewrite or delete its original history row. Append a new history row that records the superseding outcome and references the relevant original history/job.
 
@@ -126,6 +126,12 @@ If a create webhook arrives for an unknown Salesforce record, create the portal 
 7. On success, mark the job complete, set `sf_base_value` for each sent field to the value sent, and persist the Salesforce ID for a newly created record. On transient failure, retain the job and retry with backoff. A Salesforce 429 response immediately reduces the sending rate.
 
 For portal-created records, create the local record first and enqueue a create job. Later updates wait behind that create job. When the create response returns, save the Salesforce ID mapping.
+
+**Parent/child dependency (contact → customer).** A contact belongs to a customer, and Salesforce needs the customer's Salesforce ID to create or update the contact's customer link.
+
+- Outbound: a contact job whose customer has no `salesforce_id` yet gets status `blocked` and `depends_on_job_id` pointing at the customer's create job. The worker skips blocked jobs. When the customer create succeeds, the dependent jobs become `pending`. If the customer create ends up `dead` (section 11), dependents stay blocked and raise an alert.
+- Inbound: a contact webhook can arrive before its customer's webhook. Store the contact with `customer_salesforce_id` only, and leave the portal `customer_id` null with `parent_pending = true`. Do not reject the event, and do not use a foreign key on the Salesforce ID. When the customer webhook arrives, resolve all pending children in the same transaction. If the customer has not arrived after 10 seconds, fetch it through the shared limiter. This fits the 30-second target, since 10 s plus one read is well under it.
+- Customer and contact edits remain independent in all other respects: a customer-name edit never waits for contact jobs.
 
 A shared limiter targets **60 Salesforce API requests/second**, leaving headroom below the hard **100 requests/second** cap. All worker instances share the same limiter.
 
