@@ -4,7 +4,7 @@
 
 | Area | Working assumption | If the assumption is wrong |
 |---|---|---|
-| Peak traffic | 20 edits/second; quiet traffic is 2 edits/second | Recalculate queue capacity and recovery time using the measured peak |
+| Peak traffic | 20 edits/second from the portal and 20 edits/second from Salesforce (40/s combined); quiet traffic is 2 edits/second per side | Recalculate queue capacity and recovery time using the measured peak. Only portal edits cost Salesforce API calls; Salesforce edits arrive as webhooks outside the cap, but they are read back as recovery reads after an outage |
 | Salesforce webhook body | Changed fields only, as in the sample | If Salesforce sends the full record, compare it with stored values and process only fields that actually changed |
 | Salesforce outage recovery | We can query records changed since a saved `LastModifiedDate` checkpoint | If this is unavailable, changes whose webhooks were lost during the outage may not be recoverable |
 | Portal edit timestamp | PostgreSQL assigns the timestamp when the save is accepted | If the business needs client-side event time, it must be sent and validated separately |
@@ -260,7 +260,7 @@ Pending outbound jobs are stored in PostgreSQL, not in worker memory. A process 
 
 Assumptions:
 
-- Peak portal edit rate: **20 edits/second**.
+- Peak portal edit rate: **20 edits/second** (each one costs one Salesforce API call). Peak Salesforce edit rate is also 20/s, but those edits cost no calls outbound; they only drive the recovery reads below. Database write load at peak is about 40 transactions/second across both directions.
 - Salesforce API target: **60 requests/second**.
 - Salesforce outage: **6 hours = 21,600 seconds**.
 - Recovery query page size: **200 changed records**.
@@ -280,7 +280,7 @@ When Salesforce returns, new edits continue at 20/s while outbound work can be s
 
 ### Recovery reads
 
-At most 432,000 Salesforce-side changed records are assumed for the outage window:
+Salesforce-side edits are assumed to run at the same peak of 20/s during the outage, so at most `20 × 21,600 = 432,000` changed records. This is an upper bound: repeated edits to one record count once in the query, so the real page count is lower.
 
 `432,000 records ÷ 200 records/page = 2,160 page requests`
 

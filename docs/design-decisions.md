@@ -4,7 +4,7 @@ This file records the important choices behind the system design. It is a concis
 
 ## Traffic and Salesforce API budget
 
-- Peak traffic assumption: 20 edits/second; quiet traffic: 2 edits/second.
+- Peak traffic assumption: 20 edits/second from the portal and 20 edits/second from Salesforce (40/s combined); quiet traffic: 2 edits/second per side. Only portal edits cost Salesforce API calls; Salesforce-side edits drive the recovery reads after an outage.
 - Salesforce's stated hard cap is 100 API requests/second.
 - Target 60 requests/second to leave 40 requests/second of headroom.
 - Every Salesforce API request counts against the shared limit, including retries and recovery reads.
