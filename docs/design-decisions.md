@@ -22,7 +22,7 @@ This file records the important choices behind the system design. It is a concis
 - If a full record arrives, diff it against stored values and process only fields that changed.
 - Salesforce event ordering uses webhook `occurredAt`.
 - Portal ordering uses the timestamp assigned by PostgreSQL when the save is accepted.
-- Assume clock skew of no more than one second. Ordering is a strict total order on (timestamp, source rank with Salesforce above portal, tiebreak ID). A "within one second, Salesforce wins" window was rejected because it is not transitive. Decisions inside the skew window are flagged `close_call`.
+- Assume clock skew of no more than one second. Ordering is a strict total order on (timestamp, source rank with Salesforce above portal, tiebreak ID). A "within one second, Salesforce wins" window was rejected because it leaves exact ties undefined and silently favours Salesforce on close calls. Decisions inside the skew window are flagged `close_call`.
 - A losing Salesforce edit triggers a corrective outbound job carrying the portal's winning value, so the two sides converge.
 - Portal same-field concurrent edits use per-field optimistic versions; a stale save is rejected and shown to the user.
 

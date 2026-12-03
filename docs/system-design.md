@@ -168,7 +168,7 @@ A job also becomes `dead` after 20 consecutive transient failures with the API o
 
 **Parent/child dependency (contact → customer).** A contact belongs to a customer, and Salesforce needs the customer's Salesforce ID to create or update the contact's customer link.
 
-- Outbound: a contact job whose customer has no `salesforce_id` yet gets status `blocked` and `depends_on_job_id` pointing at the customer's create job. The worker skips blocked jobs. When the customer create succeeds, the dependent jobs become `pending`. If the customer create ends up `dead` (section 11), dependents stay blocked and raise an alert.
+- Outbound: a contact job whose customer has no `salesforce_id` yet gets status `blocked` and `depends_on_job_id` pointing at the customer's create job. The worker skips blocked jobs. When the customer create succeeds, the dependent jobs become `pending`. If the customer create ends up `dead` (see failure classification above), dependents stay blocked and raise an alert.
 - Inbound: a contact webhook can arrive before its customer's webhook. Store the contact with `customer_salesforce_id` only, and leave the portal `customer_id` null with `parent_pending = true`. Do not reject the event, and do not use a foreign key on the Salesforce ID. When the customer webhook arrives, resolve all pending children in the same transaction. If the customer has not arrived after 10 seconds, fetch it through the shared limiter. This fits the 30-second target, since 10 s plus one read is well under it.
 - Customer and contact edits remain independent in all other respects: a customer-name edit never waits for contact jobs.
 
@@ -210,11 +210,13 @@ For the same field, use field-level last-write-wins (LWW) based on the source ti
 
 Compare edits as a strict total order on the tuple **(timestamp, source rank, tiebreak ID)**. Source rank puts Salesforce above the portal. The tiebreak ID is the Salesforce `eventId` or the portal history ID, compared lexicographically. Two edits are never "equal", so every replica reaches the same winner regardless of arrival order.
 
-A fixed "within one second, Salesforce wins" window is deliberately not used. It is not transitive: with edits at t=0 (portal), t=0.8 (Salesforce) and t=1.5 (portal), the winner would depend on which pair is compared first. Instead, when the two timestamps are within the assumed one-second clock skew, the decision still follows the total order, and the history row is flagged `close_call = true` so a human can review it.
+A fixed "within one second, Salesforce wins" window is deliberately not used. It is deterministic, but it leaves exact ties undefined (two edits with the same timestamp from the same source) and it silently hands every close call to Salesforce, including a portal edit that was really 0.9 s newer. Instead, the decision always follows the total order, and when the two timestamps are within the assumed one-second clock skew the history row is flagged `close_call = true` so a human can review it.
 
 The losing edit is retained in `field_history` with status `not_applied`; it is not discarded.
 
-**Convergence after a loss.** A losing Salesforce edit leaves Salesforce holding a value the portal rejected. If the winning portal value is not already in Salesforce (it differs from `sf_base_value`), enqueue a corrective job to send the winning value. This job carries a portal-originated value, so it does not break the loop rule in section 9. Once it succeeds, `sf_base_value` equals the winner and any echo is a no-op. For two concurrent portal saves, the expected per-field version allows only the first save against that version to be accepted. The second stale save is rejected and shown the current value and its actor/time.
+**Convergence after a loss.** A losing Salesforce edit leaves Salesforce holding a value the portal rejected. If the winning portal value is not already in Salesforce (it differs from `sf_base_value`), enqueue a corrective job to send the winning value. This job carries a portal-originated value, so it does not break the loop rule in section 9. Once it succeeds, `sf_base_value` equals the winner and any echo is a no-op.
+
+For two concurrent portal saves, the expected per-field version allows only the first save against that version to be accepted. The second stale save is rejected and shown the current value and its actor/time.
 
 The outbound worker rechecks whether a queued portal edit is still current immediately before sending it. The design assumes Salesforce can conditionally reject an update if the record changed after our check. If Salesforce cannot do this, a Salesforce edit can race with the outbound API call; post-write reconciliation reduces the risk but cannot fully prevent a stale overwrite.
 
