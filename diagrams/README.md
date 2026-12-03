@@ -42,30 +42,29 @@ Shows the inbound webhook transaction and the outbound portal-edit job lifecycle
 ```mermaid
 sequenceDiagram
   autonumber
-  participant Sales as Salesforce
-  participant WH as Webhook Handler
-  participant DB as PostgreSQL
-  participant User as Portal User
-  participant App as Portal App
-  participant Q as Outbound Jobs
-  participant W as Sync Worker
+  participant SF as Salesforce
+  participant WH as WebhookHandler
+  participant DB as Postgres
+  participant PU as PortalUser
+  participant APP as PortalApp
+  participant Q as OutboundQueue
+  participant W as SyncWorker
 
-  Sales->>WH: HTTPS webhook + signature
+  SF->>WH: Send HTTPS webhook
   WH->>WH: Verify signature and event ID
-  WH->>DB: Apply winning fields + append history
-  WH->>DB: Store processed event ID
-  Note over WH,DB: One transaction; no outbound job
-  WH-->>Sales: Acknowledge after commit
+  WH->>DB: Apply winning fields and append history
+  WH->>DB: Save processed event ID
+  WH-->>SF: Acknowledge after commit
 
-  User->>App: Save portal edit
-  App->>DB: Check expected field version
-  App->>DB: Update record + append history
-  App->>Q: Enqueue job in same transaction
+  PU->>APP: Submit portal edit
+  APP->>DB: Check expected field version
+  APP->>DB: Save record and append history
+  APP->>Q: Enqueue outbound job in same transaction
   W->>Q: Claim pending job
-  W->>DB: Recheck whether edit is still current
-  W->>Sales: Salesforce create/update API
-  Sales-->>W: Success or retryable failure
-  W->>Q: Mark complete or retain for retry
+  W->>DB: Check whether edit is still current
+  W->>SF: Call Salesforce create or update API
+  SF-->>W: Return success or failure
+  W->>Q: Mark complete or schedule retry
 ```
 
 ## 3. Conflict resolution and loop prevention
